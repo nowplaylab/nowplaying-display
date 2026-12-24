@@ -306,6 +306,13 @@ public class LyricsView extends View {
     }
 
     /** Позиция трека в мс. */
+    private boolean scrollingLines;
+
+    boolean needsScrollFrame() {
+        return getVisibility() == VISIBLE && !texts.isEmpty()
+                && (scrollingLines || isBrowsing() || SystemClock.uptimeMillis() - lineChangedAt < 320);
+    }
+
     public void setPosition(long posMs, long durMs) {
         setPosition(posMs, durMs, false);
     }
@@ -623,6 +630,7 @@ public class LyricsView extends View {
             }
         }
 
+        scrollingLines = moving;
         float fade = Math.min(1f, (SystemClock.uptimeMillis() - lineChangedAt) / 320f);
         float blend = 1f - (float) Math.pow(1f - fade, 3);
         if (synced && fade < 1f && !browsing) moving = true;

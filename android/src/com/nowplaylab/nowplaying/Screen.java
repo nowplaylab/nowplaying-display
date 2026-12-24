@@ -194,7 +194,8 @@ public class Screen extends android.view.ContextThemeWrapper {
     private int[] bgColors = {0xff202020, 0xff0e0e0e, 0xff0e0e0e};
     // свечение за обложкой, «дышит» под музыку (уровень звука ПК идёт потоком с /api/pulse)
     private View glow;
-    private View bgFill;   // фон из цветов обложки (под всем)
+    private boolean liveBackground;
+    private CoverFlowView bgFill;   // фон из цветов обложки (под всем)
     private GradientDrawable glowDrawable;
     private VisualizerView visualizer;
     private volatile String visStyle = "off";   // визуализатор: off, bars, wave, dots
@@ -328,7 +329,9 @@ public class Screen extends android.view.ContextThemeWrapper {
         background = new GradientDrawable(GradientDrawable.Orientation.TL_BR, bgColors);
         // фон из цветов обложки — отдельным слоем, а не фоном root: так к нему применяется поправка
         // цвета, а root остаётся без слоя (иначе видео под ним не видно, см. applyColor)
-        bgFill = new View(this);
+        liveBackground = prefs.getBoolean("liveBackground", false);
+        forceBackground = liveBackground;
+        bgFill = new CoverFlowView(this);
         bgFill.setBackgroundDrawable(background);
         root.addView(bgFill, new FrameLayout.LayoutParams(-1, -1));
         // жесты: тап — пауза/продолжить, свайп — следующий/предыдущий, долгое нажатие — адрес ПК
@@ -934,7 +937,7 @@ public class Screen extends android.view.ContextThemeWrapper {
     private void animateBackground(JSONObject j) {
         int[] to;
         lastNow = j;
-        JSONArray cs = "color".equals(trackBgMode) ? null : j.optJSONArray("colors");
+        JSONArray cs = !liveBackground && "color".equals(trackBgMode) ? null : j.optJSONArray("colors");
         try {
             if (cs != null && cs.length() == 3) {
                 to = new int[]{Color.parseColor(cs.getString(0)), Color.parseColor(cs.getString(1)),
@@ -948,6 +951,17 @@ public class Screen extends android.view.ContextThemeWrapper {
         }
         if (!forceBackground && java.util.Arrays.equals(to, bgColors)) return;
         forceBackground = false;
+        if (liveBackground) {
+            bgFill.setPalette(to);
+        } else {
+            fadeGradient(to);
+        }
+        bgColors = to;
+        setGlowColor(to);
+        bgColor = to[0];
+    }
+
+    private void fadeGradient(int[] to) {
         final int[] from = bgColors.clone(), target = to;
         final ArgbEvaluator ev = new ArgbEvaluator();
         ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
@@ -961,9 +975,6 @@ public class Screen extends android.view.ContextThemeWrapper {
             }
         });
         a.start();
-        bgColors = to;
-        setGlowColor(to);
-        bgColor = to[0];
     }
 
     private static final int SHADOW = 36;
@@ -2145,6 +2156,8 @@ public class Screen extends android.view.ContextThemeWrapper {
             updateTimer(t);
             if (!idleNow || idleSince == 0) idleSince = t;
             updateScreen(idleNow, t);
+            if (liveBackground) bgFill.tick(t, playing && !idleNow && dark.getVisibility() != View.VISIBLE,
+                    lyrics.needsScrollFrame());
             ui.postDelayed(this, 100);
         }
     };
@@ -2423,21 +2436,44 @@ public class Screen extends android.view.ContextThemeWrapper {
         }
     }
 
+    private void setLiveBackground(boolean enabled) {
+        if (liveBackground == enabled) return;
+        liveBackground = enabled;
+        forceBackground = true;
+        if (enabled) {
+            clipId = null;
+            clearClip();
+        } else {
+            bgFill.clearFlow();
+            background.setColors(bgColors);
+            bgFill.setBackgroundDrawable(background);
+        }
+        if (lastNow != null) animateBackground(lastNow);
+    }
+
     private void askServer() {
         final EditText e = new EditText(this);
         e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         e.setHint("192.168.1.10:47801");
         if (server != null) e.setText(server);
+        final android.widget.CheckBox flow = new android.widget.CheckBox(this);
+        flow.setText("Живой фон вместо фона с ПК");
+        flow.setChecked(liveBackground);
+        LinearLayout options = new LinearLayout(this);
+        options.setOrientation(LinearLayout.VERTICAL);
+        options.addView(e);
+        options.addView(flow);
         new AlertDialog.Builder(this)
                 .setTitle("Адрес компьютера")
                 .setMessage("Оставьте пустым для автопоиска")
-                .setView(e)
+                .setView(options)
                 .setPositiveButton("OK", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         String s = e.getText().toString().trim();
                         if (s.length() > 0 && !s.contains(":")) s += ":47801";
                         server = s.length() > 0 ? s : null;
-                        prefs.edit().putString("server", server).commit();
+                        prefs.edit().putString("server", server).putBoolean("liveBackground", flow.isChecked()).apply();
+                        setLiveBackground(flow.isChecked());
                     }
                 })
                 .setNegativeButton("Отмена", null)
@@ -2462,7 +2498,9 @@ public class Screen extends android.view.ContextThemeWrapper {
                         + "&dev=" + deviceId() + "&name=" + java.net.URLEncoder.encode(android.os.Build.MODEL, "UTF-8")
                         + (isTv() ? "&tv=1" : ""), 3000), "UTF-8"));
                 failures = 0;
-                ui.post(new Runnable() { public void run() { apply(now); } });
+                ui.post(new Runnable() { public void run() {
+                    if (running && gen == generation) apply(now);
+                } });
                 setStatus("");
             } catch (Exception e) {
                 failures++;
@@ -2478,7 +2516,7 @@ public class Screen extends android.view.ContextThemeWrapper {
                     }
                 }
             }
-            sleep(1000);
+            sleep(failures == 0 && playing ? 500 : 1000);
         }
     }
 
@@ -2622,11 +2660,11 @@ public class Screen extends android.view.ContextThemeWrapper {
         // за треком: своё фото/видео или видео клипа из Яндекс Музыки
         String nclip = null, path = null, type = "video";
         JSONObject tm = j.optJSONObject("track_media");
-        if (tm != null) {   // своё фото/видео или размытая обложка — сервер присылает только то, что выбрано
+        if (!liveBackground && tm != null) {   // своё фото/видео или размытая обложка — сервер присылает только то, что выбрано
             nclip = "t:" + tm.optString("id");
             path = tm.has("url") ? tm.optString("url") : "/bg-track/" + tm.optString("id") + "." + tm.optString("ext", "mp4");
             type = tm.optString("type", "video");
-        } else if (!j.isNull("clip") && j.optString("clip", "").length() > 0) {
+        } else if (!liveBackground && !j.isNull("clip") && j.optString("clip", "").length() > 0) {
             // телевизору сервер отдаёт клип в полном качестве, планшету — лёгкий и размытый
             boolean hd = j.optBoolean("clip_hd");
             nclip = (hd ? "h:" : "c:") + j.optString("clip");

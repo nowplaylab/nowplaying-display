@@ -27,6 +27,7 @@ from aiohttp import web
 from PIL import Image, ImageEnhance, ImageFilter
 import truststore  # проверка сертификатов через хранилище Windows (достраивает цепочки, как браузер)
 if sys.platform == 'win32':   # панель «Сейчас играет» Windows
+    import spotify_window
     from winrt.windows.media.control import (
         GlobalSystemMediaTransportControlsSessionManager as SessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
@@ -101,15 +102,52 @@ JUNK = re.compile(r'tiktok|youtube shorts|#shorts', re.I)
 MIN_TRACK_MS = 45000   # короче — это ролик, уведомление или реклама, а не песня
 
 
-def pick_session(mgr, eligible):
-    sessions = [x for x in mgr.get_sessions() if x.source_app_user_model_id in eligible]
-    for s in sessions:
-        if s.get_playback_info().playback_status == Status.PLAYING:
-            return s
+def is_spotify(app_id):
+    return app_id.lower() == 'spotify.exe' or app_id.lower().startswith('spotifyab.spotifymusic_')
+
+
+async def session_snapshot(session):
+    try:
+        app_id = session.source_app_user_model_id or ''
+        props = await asyncio.wait_for(session.try_get_media_properties_async(), 0.8)
+        tl = session.get_timeline_properties()
+        playing = session.get_playback_info().playback_status == Status.PLAYING
+        length = (tl.end_time - tl.start_time).total_seconds() * 1000 if tl.end_time else 0
+        if not (props.title or '').strip() or JUNK.search(f'{props.title} {props.artist}'):
+            return None
+        if 0 < length < MIN_TRACK_MS and not is_spotify(app_id):
+            return None
+        return session, props, tl, playing, app_id
+    except Exception as exc:
+        log.debug('media session: %s', exc)
+        return None
+
+
+async def pick_session(mgr):
+    # Проверяем и используем один снимок каждой сессии, даже если у них общий app_id.
+    rows = await asyncio.gather(*(session_snapshot(x) for x in mgr.get_sessions()))
+    rows = [r for r in rows if r]
     cur = mgr.get_current_session()
-    if cur is not None and cur.source_app_user_model_id in eligible:
-        return cur
-    return sessions[0] if sessions else None
+    active_id = cur.source_app_user_model_id if cur else None
+    return max(rows, key=lambda r: (r[3], r[4] == active_id,
+                                    r[2].last_updated_time.timestamp() if is_spotify(r[4]) and r[2].last_updated_time else 0),
+               default=None)
+
+
+async def load_windows_art(tid, ref):
+    try:
+        data = await asyncio.wait_for(read_thumbnail(ref), 2)
+        if data and state['track_id'] == tid:
+            result = await asyncio.to_thread(process_art, data)
+            if state['track_id'] == tid and tid not in art:
+                set_art(tid, *result)
+    except Exception as exc:
+        log.debug('art: %s', exc)
+    finally:
+        thumbnail_jobs.pop(tid, None)
+
+
+thumbnail_jobs = {}
 
 
 async def read_thumbnail(ref):
@@ -227,6 +265,8 @@ async def improve_art(app, tid, title, artist):
                 data = await r.read() if r.status == 200 else None
             if data and tid == state['track_id']:
                 jpeg, color, colors = await asyncio.get_running_loop().run_in_executor(None, process_art, data)
+                if tid != state['track_id']:
+                    return
                 set_art(tid, jpeg, color, colors)
                 art_attempts[tid] = 99  # больше не перезаписывать обложкой из Windows
         log.info('sharp art for %s — %s: %s', artist, title, url or 'no match')
@@ -273,41 +313,53 @@ async def poll_other(app):
 
 
 async def update_state(app, mgr):
-    eligible = set()
-    for x in mgr.get_sessions():
-        try:
-            pr = await x.try_get_media_properties_async()
-            t = x.get_timeline_properties()
-            length = (t.end_time - t.start_time).total_seconds() * 1000 if t.end_time else 0
-            if pr.title and not JUNK.search(f'{pr.title} {pr.artist}') and not (0 < length < MIN_TRACK_MS):
-                eligible.add(x.source_app_user_model_id)
-        except Exception:
-            pass
-    s = pick_session(mgr, eligible)
-    # VLC в панель Windows не попадает — спрашиваем его самого. Берём его, если через Windows
-    # ничего не играет (или там пауза, а VLC играет)
-    vs = await VLC.now(app['http'])
-    if vs and (s is None or (vs['playing'] and s.get_playback_info().playback_status != Status.PLAYING)):
-        current.update(session=None, src=VLC)
-        await use_source(app, VLC, vs)
-        return
-    current.update(session=s, src=None)
-    if s is None:
+    row = await pick_session(mgr)
+    if not row or not row[3]:
+        vs = await VLC.now(app['http'])
+        if vs and (not row or vs['playing']):
+            current.update(session=None, src=VLC)
+            current.pop('watch', None)
+            await use_source(app, VLC, vs)
+            return
+    if row is None:
+        # Spotify иногда на мгновение убирает сессию при смене песни.
+        if is_spotify(state['app']) and now_ms() - state['measured_at'] < 1800:
+            return
+        current.update(session=None, src=None)
+        current.pop('watch', None)
         state.update(track_id=None, playing=False, title='', artist='', album='', app='')
         return
-    props = await s.try_get_media_properties_async()
-    tl = s.get_timeline_properties()
-    pb = s.get_playback_info()
-    title, artist = split_title(clean_title(props.title or ''), props.artist or props.album_artist or '')
-    app_id = s.source_app_user_model_id or ''
-    tid = hashlib.sha1(f'{app_id}|{title}|{artist}'.encode()).hexdigest()[:12] if title else None
-    playing = pb.playback_status == Status.PLAYING
 
+    s, props, tl, playing, app_id = row
+    current.update(session=s, src=None)
+    title, artist = split_title(clean_title(props.title or ''), props.artist or props.album_artist or '')
+    album = props.album_title or ''
     pos = tl.position.total_seconds() * 1000 if tl.position else 0
     dur = (tl.end_time - tl.start_time).total_seconds() * 1000 if tl.end_time else 0
     upd = tl.last_updated_time.timestamp() * 1000 if tl.last_updated_time else now_ms()
     if playing and 0 < upd <= now_ms():
-        pos += now_ms() - upd  # Windows обновляет позицию редко — досчитываем
+        pos += now_ms() - upd
+    fallback = None
+    if is_spotify(app_id):
+        if 'watch' not in current:
+            current['watch'] = spotify_window.TrackWatch()
+        watch = current['watch']
+        window = None
+        if playing:
+            try:
+                window = await asyncio.to_thread(spotify_window.window_track)
+            except Exception as exc:
+                log.debug('Spotify window: %s', exc)
+        fallback = watch.check((props.title.strip(), artist), window, now_ms())
+        if fallback:
+            title, artist = clean_title(fallback[0]), fallback[1]
+            album, dur = '', 0
+            if not playing:
+                watch.since = now_ms() - state['position_ms']
+            pos = max(0, now_ms() - watch.since)
+    else:
+        current.pop('watch', None)
+    tid = hashlib.sha1(f'{app_id}|{title}|{artist}'.encode()).hexdigest()[:12] if title else None
     if seek_hold.get('tid') == tid and now_ms() < seek_hold['until']:
         pos = seek_hold['pos'] + (now_ms() - seek_hold['at'] if playing else 0)
     if dur:
@@ -317,27 +369,20 @@ async def update_state(app, mgr):
         log.info('track: %s — %s [%s]', artist, title, app_id)
         state.update(color=art[tid][1] if tid in art else '#202020', colors=art[tid][2] if tid in art else None)
         art_attempts.clear()
-    # обложку пробуем несколько раз: Яндекс Музыка отдаёт её чуть позже названия
-    if tid and tid not in art and props.thumbnail and art_attempts.get(tid, 0) < 6:
+    # Сначала публикуем название. Медленная обложка не задерживает следующий опрос.
+    state.update(track_id=tid, playing=playing, title=title, artist=artist, album=album,
+                 app=app_id, position_ms=int(pos), duration_ms=int(dur), measured_at=now_ms())
+    if (tid and not fallback and tid not in art and tid not in thumbnail_jobs
+            and props.thumbnail and art_attempts.get(tid, 0) < 6):
         art_attempts[tid] = art_attempts.get(tid, 0) + 1
-        try:
-            data = await read_thumbnail(props.thumbnail)
-            if data:
-                jpeg, color, colors = await asyncio.get_running_loop().run_in_executor(None, process_art, data)
-                if tid not in art:  # iTunes мог успеть раньше
-                    set_art(tid, jpeg, color, colors)
-        except Exception as e:
-            log.warning('art: %s', e)
+        thumbnail_jobs[tid] = asyncio.create_task(load_windows_art(tid, props.thumbnail))
     if tid and artist and tid not in itunes_jobs:
         itunes_jobs[tid] = asyncio.create_task(improve_art(app, tid, title, artist))
     # текст ищем, когда известны и название, и (по возможности) длительность
     if tid and want_lyrics(tid, dur):
-        lyrics_jobs[tid] = asyncio.create_task(fetch_lyrics(app, tid, title, artist, props.album_title or '', dur))
+        lyrics_jobs[tid] = asyncio.create_task(fetch_lyrics(app, tid, title, artist, album, dur))
     if tid and dur > 0:
         CLIPS.request(app['http'], tid, title, artist, dur)
-
-    state.update(track_id=tid, playing=playing, title=title, artist=artist, album=props.album_title or '',
-                 app=app_id, position_ms=int(pos), duration_ms=int(dur), measured_at=now_ms())
 
 
 def want_lyrics(tid, dur, wait=True):
@@ -347,18 +392,34 @@ def want_lyrics(tid, dur, wait=True):
         return False
     now = time.time()
     meta = lyrics_meta.get(tid)
-    if meta and lyrics.get(tid, {}).get('source') == 'spicy' and now - meta['at'] > 3 * 86400:
-        lyrics.pop(tid, None)
-        lyrics_meta.pop(tid, None)
-        meta = None
     if meta is None:
         seen = lyrics_seen.setdefault(tid, now)
         if len(lyrics_seen) > 300:
             lyrics_seen.pop(next(iter(lyrics_seen)))
         return not wait or dur > 0 or now - seen > 3
-    if dur > 0 and (meta['dur'] == 0 or abs(meta['dur'] - dur) > 1000):
+    age = now - meta['at']
+    if dur > 0 and meta['dur'] == 0:
         return True
-    return not meta['complete'] and meta['tries'] < 4 and now - meta['at'] > 15 * meta['tries']
+    if dur > 0 and abs(meta['dur'] - dur) > 1000:
+        # Windows иногда обновляет длительность раньше названия. Ждём второй опрос.
+        if meta.get('pending_duration') != dur:
+            meta['pending_duration'] = dur
+            return False
+        return True
+    meta.pop('pending_duration', None)
+    if not meta['complete'] and meta['tries'] < 4 and age > 15 * meta['tries']:
+        return True
+    # Не удаляем старый результат на время обновления. После исчерпания попыток
+    # проверяем снова только при воспроизведении, без запросов на паузе.
+    value = lyrics.get(tid, {})
+    if not state['playing'] or value.get('source') == 'file':
+        return False
+    if value.get('source') != 'spicy':
+        return age >= 600
+    if age < 1800:
+        return False
+    return age >= 21600 or not any(line.get('words') for line in value['synced'])
+
 
 
 def lyrics_dir():
@@ -383,7 +444,7 @@ async def fetch_lyrics(app, tid, title, artist, album, dur):
     result = {'synced': got.synced, 'plain': got.plain, 'source': got.source,
               'attribution': got.attribution}
     previous_meta = lyrics_meta.get(tid, {})
-    tries = previous_meta.get('tries', 0) + 1
+    tries = 1 if time.time() - previous_meta.get('at', 0) >= 600 else previous_meta.get('tries', 0) + 1
     log.info('lyrics for %s — %s (%d ms): synced %d, plain %d (%s)%s', artist, title, dur, len(result['synced']),
              len(result['plain']), got.source or 'none', '' if got.complete else f', not all sources answered, try {tries}')
     previous = lyrics.get(tid)
@@ -395,8 +456,9 @@ async def fetch_lyrics(app, tid, title, artist, album, dur):
             revision += 1
         lyrics[tid] = result
     # После запасного источника ещё дважды проверяем Spicy: метаданные плеера и каталог
-    # могут появиться с задержкой. Успешный Spicy/свой файл повторять не нужно.
-    complete = got.complete and (got.source in ('spicy', 'file') or tries >= 3)
+    # могут появиться с задержкой. Во время планового обновления достаточно одной проверки.
+    complete = got.complete and (got.source in ('spicy', 'file') or tries >= 3
+                                 or previous_meta.get('complete', False))
     lyrics_meta[tid] = {'complete': complete, 'dur': dur, 'at': time.time(), 'tries': tries,
                         'revision': revision}
     lyrics_jobs.pop(tid, None)
@@ -782,6 +844,8 @@ async def on_startup(app):
 
 async def on_cleanup(app):
     app['poll'].cancel()
+    for job in list(thumbnail_jobs.values()):
+        job.cancel()
     app['bg'].cancel()
     app['track_bg'].cancel()
     app['weather'].cancel()
