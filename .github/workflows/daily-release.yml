@@ -6,6 +6,10 @@ on:
   schedule:
     - cron: "0 9 * * *"   # 12:00 по Москве
   workflow_dispatch:
+  workflow_run:
+    workflows: ["Mac and Linux builds"]
+    branches: [main]
+    types: [completed]
 
 permissions:
   contents: write
@@ -16,6 +20,7 @@ concurrency:
 jobs:
   publish:
     name: Publish the next draft
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.id == 51567068119 && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Publish the oldest ready draft
@@ -39,10 +44,24 @@ jobs:
           releases = api(f"repos/{repo}/releases?per_page=100")
           latest = max((ver(r["tag_name"]) for r in releases if not r["draft"]), default=())
           ready = []
+          # Разовый выпуск 2.8 сразу после сборки. Другие черновики ждут расписания.
+          immediate = os.environ["GITHUB_EVENT_NAME"] == "workflow_run"
           for r in releases:
               names = {a["name"] for a in r["assets"]}
               if not r["draft"] or not re.fullmatch(r"v\d+(\.\d+)+", r["tag_name"]):
                   continue
+              if immediate and r["id"] != 495965345:
+                  continue
+              if r["id"] == 495965345:
+                  required = {"NowPlayingServer.exe", "NowPlaying-2.8.apk", "SHA256SUMS.txt",
+                              "NowPlayingServer-linux-x86_64.AppImage", "NowPlayingServer-mac-arm64.dmg",
+                              "NowPlayingServer-mac-intel.dmg"}
+                  uploaded = {a["name"] for a in r["assets"] if a["state"] == "uploaded" and a["size"] > 0}
+                  if (r["tag_name"] != "v2.8" or r["target_commitish"] != "5dd2029d616e1504c2d0ae941a3c94b86bec5f5e"
+                          or not required <= uploaded):
+                      if immediate:
+                          sys.exit("v2.8: unexpected target or missing files")
+                      continue
               if ver(r["tag_name"]) <= latest:
                   print(f"skip {r['tag_name']}: not newer than the latest release")
                   continue
