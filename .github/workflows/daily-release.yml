@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
   workflow_run:
     workflows: ["Mac and Linux builds"]
-    branches: [main]
+    branches: [main, ci/retry-2.8-mac]
     types: [completed]
 
 permissions:
@@ -20,7 +20,7 @@ concurrency:
 jobs:
   publish:
     name: Publish the next draft
-    if: github.event_name != 'workflow_run' || (github.event.workflow_run.id == 51567068119 && github.event.workflow_run.conclusion == 'success')
+    if: github.event_name != 'workflow_run' || ((github.event.workflow_run.id == 51567068119 || github.event.workflow_run.id == 52195216139) && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Publish the oldest ready draft
@@ -93,3 +93,28 @@ jobs:
           print(f"published {nxt['tag_name']}, {left} left in the queue")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write(f"Published **{nxt['tag_name']}**. Drafts left: {left}.\n")
+
+  retry-capacity:
+    name: Retry 2.8 if GitHub could not allocate a Mac
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.id == 52195216139 && github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      checks: read
+    steps:
+      - name: Retry only an unassigned Apple Silicon job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          base="repos/$GITHUB_REPOSITORY"
+          for run in 51567068119 52195216139; do
+            result=$(gh api "$base/actions/runs/$run" --jq .conclusion)
+            [ "$result" = failure ] || exit 0
+          done
+          [ "$(gh api "$base/releases/495965345" --jq .draft)" = true ] || exit 0
+          job=$(gh api "$base/actions/runs/52195216139/jobs" --jq '.jobs[] | select(.name=="macOS Apple Silicon" and .conclusion=="cancelled" and (.runner_name // "")=="") | .id')
+          [ -n "$job" ] || exit 0
+          gh api "$base/check-runs/$job/annotations" --jq '.[].message' | grep -q 'not acquired by Runner' || exit 0
+          gh api -X POST "$base/actions/jobs/$job/rerun"
