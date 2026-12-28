@@ -16,9 +16,10 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
-  group: desktop-builds-${{ inputs.version || github.ref }}
+  group: retry28-${{ inputs.version || github.ref }}
 
 jobs:
   prepare:
@@ -37,6 +38,7 @@ jobs:
           SHA=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
                 --jq ".[] | select(.tag_name == \"v$V\") | .target_commitish" | head -1)
           [ -n "$SHA" ] || { echo "нет релиза v$V"; exit 1; }
+          [ "$V" = 2.8 ] && [ "$SHA" = 5dd2029d616e1504c2d0ae941a3c94b86bec5f5e ] || exit 1
           echo "ref=$SHA" >> "$GITHUB_OUTPUT"
 
   build:
@@ -49,16 +51,8 @@ jobs:
       matrix:
         include:
           - name: macOS Apple Silicon
-            os: macos-26
+            os: macos-15
             file: NowPlayingServer-mac-arm64
-            optional: false
-          - name: macOS Intel
-            os: macos-15-intel
-            file: NowPlayingServer-mac-intel
-            optional: true
-          - name: Linux
-            os: ubuntu-22.04      # старый glibc: AppImage запустится и на дистрибутивах постарше
-            file: NowPlayingServer-linux-x86_64
             optional: false
     steps:
       - uses: actions/checkout@v4
@@ -69,6 +63,7 @@ jobs:
           python-version: "3.12"
       - name: Install
         run: |
+          test "$(uname -m)" = arm64
           python -m pip install -q -r pc/requirements.txt pyinstaller==6.22.3
           if [ "$RUNNER_OS" = macOS ]; then brew install create-dmg; fi
           if [ "$RUNNER_OS" = Linux ]; then
@@ -139,12 +134,20 @@ jobs:
         with:
           path: files
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51567068119
+          path: files
+          pattern: NowPlayingServer-*
+          merge-multiple: true
       - name: Upload to the draft and update SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ github.token }}
           V: ${{ inputs.version }}
         run: |
           set -eu
+          [ -f files/NowPlayingServer-mac-intel.dmg ]
           ls -l files
           [ -f files/NowPlayingServer-mac-arm64.dmg ] && [ -f files/NowPlayingServer-linux-x86_64.AppImage ] \
             || { echo "главные сборки не готовы — черновик не трогаю"; exit 1; }
